@@ -67,15 +67,15 @@ func (bw *BufferedWriterMongo) WithAutoFlush(duration time.Duration) *BufferedWr
 				for {
 					select {
 					case <-ticker.C:
-						var shouldFlush bool
-						_ = bw.synced(func() error {
-							shouldFlush = time.Now().After(bw.lastWriteTime.Add(bw.flushDuration)) && len(bw.buffer) > 0
-							return nil
-						})
-						if shouldFlush {
-							if err := bw.Flush(); err != nil {
-								log.Printf("[WARN] flush failed, %s", err)
+						err := bw.synced(func() error {
+							// Close cancels the context and leaves the whole buffer for the next Close if its write failed
+							if bw.ctx.Err() != nil || len(bw.buffer) == 0 || time.Since(bw.lastWriteTime) <= bw.flushDuration {
+								return nil
 							}
+							return bw.flush()
+						})
+						if err != nil {
+							log.Printf("[WARN] flush failed, %s", err)
 						}
 					case <-bw.ctx.Done():
 						return
@@ -104,11 +104,13 @@ func (bw *BufferedWriterMongo) Write(rec interface{}) error {
 
 // Flush writes everything left in buffer to mongo
 func (bw *BufferedWriterMongo) Flush() error {
-	err := bw.synced(func() error {
-		err := bw.writeBuffer()
-		bw.buffer = bw.buffer[0:0]
-		return err
-	})
+	return bw.synced(bw.flush)
+}
+
+// flush writes the buffer and empties it, also after an error. Called under the lock.
+func (bw *BufferedWriterMongo) flush() error {
+	err := bw.writeBuffer()
+	bw.buffer = bw.buffer[0:0]
 	if err != nil {
 		return fmt.Errorf("failed to flush to %s/%s, %v", bw.db, bw.collection, err)
 	}
@@ -118,7 +120,9 @@ func (bw *BufferedWriterMongo) Flush() error {
 // Close flushes all in-fly records and terminates background auto-flusher
 func (bw *BufferedWriterMongo) Close() (err error) {
 	return bw.synced(func() error {
-		err = bw.writeBuffer()
+		if err = bw.writeBuffer(); err == nil {
+			bw.buffer = bw.buffer[0:0]
+		}
 		if bw.flushDuration > 0 {
 			bw.cancel()
 			<-bw.ctx.Done()
@@ -135,7 +139,7 @@ func (bw *BufferedWriterMongo) writeBuffer() (err error) {
 	}
 
 	coll := bw.client.Database(bw.db).Collection(bw.collection)
-	_, err = coll.InsertMany(bw.ctx, bw.buffer)
+	_, err = coll.InsertMany(context.Background(), bw.buffer) // not bw.ctx, Close cancels it even if the write failed
 	return err
 }
 
