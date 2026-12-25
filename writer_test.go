@@ -86,6 +86,54 @@ func TestWriter_CloseAgainAfterError(t *testing.T) {
 	}
 }
 
+func TestWriter_CloseAgainAfterPartialWrite(t *testing.T) {
+	for _, autoFlush := range []time.Duration{0, time.Minute} {
+		t.Run(autoFlush.String(), func(t *testing.T) {
+			mg, coll, teardown := MakeTestConnection(t)
+			defer teardown()
+			_, err := coll.InsertOne(context.Background(), bson.M{"_id": "same"})
+			require.NoError(t, err)
+
+			wr := NewBufferedWriter(mg, "test", coll.Name(), 4).WithAutoFlush(autoFlush)
+			require.NoError(t, wr.Write(bson.M{"key1": "val1"}))
+			require.NoError(t, wr.Write(bson.M{"_id": "same", "key1": "val2"}))
+			require.NoError(t, wr.Write(bson.M{"key1": "val3"}))
+			require.Error(t, wr.Close(), "duplicate id in the middle")
+
+			_, err = coll.DeleteOne(context.Background(), bson.M{"_id": "same"})
+			require.NoError(t, err)
+			require.NoError(t, wr.Close(), "the rest is written on the second call")
+
+			for _, val := range []string{"val1", "val2", "val3"} {
+				count, err := coll.CountDocuments(context.Background(), bson.M{"key1": val})
+				require.NoError(t, err)
+				assert.Equal(t, 1, int(count), val)
+			}
+		})
+	}
+}
+
+func TestWriter_WriteAgainAfterPartialWrite(t *testing.T) {
+	mg, coll, teardown := MakeTestConnection(t)
+	defer teardown()
+	_, err := coll.InsertOne(context.Background(), bson.M{"_id": "same"})
+	require.NoError(t, err)
+
+	wr := NewBufferedWriter(mg, "test", coll.Name(), 2)
+	require.NoError(t, wr.Write(bson.M{"key1": "val1"}))
+	require.Error(t, wr.Write(bson.M{"_id": "same", "key1": "val2"}), "duplicate id at the end of the buffer")
+
+	_, err = coll.DeleteOne(context.Background(), bson.M{"_id": "same"})
+	require.NoError(t, err)
+	require.NoError(t, wr.Write(bson.M{"key1": "val3"}), "the buffer is full again")
+
+	for _, val := range []string{"val1", "val2", "val3"} {
+		count, err := coll.CountDocuments(context.Background(), bson.M{"key1": val})
+		require.NoError(t, err)
+		assert.Equal(t, 1, int(count), val)
+	}
+}
+
 func TestWriter_CloseAgainWithoutServer(t *testing.T) {
 	opts := options.Client().ApplyURI("mongodb://127.0.0.1:1").SetServerSelectionTimeout(300 * time.Millisecond)
 	mg, err := driver.Connect(context.Background(), opts)
