@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -18,15 +20,19 @@ import (
 func Connect(ctx context.Context, opts *options.ClientOptions, u string, extras ...string) (*driver.Client, map[string]interface{}, error) {
 	mongoURL, extMap, err := parseExtMongoURI(u, extras)
 	if err != nil {
-		return nil, nil, fmt.Errorf("can't parse mongo url: %w", err)
+		return nil, nil, fmt.Errorf("can't parse mongo url: %w", hideURL(err))
 	}
 
 	res, err := driver.Connect(ctx, opts.ApplyURI(mongoURL))
 	if err != nil {
-		return nil, nil, fmt.Errorf("can't connect to mongo: %w", err)
+		return nil, nil, fmt.Errorf("can't connect to mongo: %w", hideURL(err))
 	}
 
 	if err = res.Ping(ctx, nil); err != nil {
+		// the server quotes the name it rejects, and with a malformed url a password can be a part of this name
+		if strings.Contains(err.Error(), "(InvalidNamespace)") {
+			err = errors.New("invalid database name")
+		}
 		return nil, nil, fmt.Errorf("can't ping mongo: %w", err)
 	}
 
@@ -58,6 +64,29 @@ func parseExtMongoURI(u string, extras []string) (host string, ex map[string]int
 	}
 	uu.RawQuery = q.Encode()
 	return uu.String(), exMap, nil
+}
+
+// hideURL replaces the errors that quote the url or a part of it, as the password may be in this part
+func hideURL(err error) error {
+	var parseErr *url.Error
+	var escapeErr url.EscapeError
+	var addrErr *net.AddrError
+	var portErr *strconv.NumError
+	var dnsErr *net.DNSError
+	text := strings.ToLower(err.Error())
+	if errors.As(err, &dnsErr) {
+		text = strings.ToLower(dnsErr.Error()) // the driver may add a link to its docs
+	}
+	switch {
+	case errors.As(err, &escapeErr):
+		return errors.New("invalid url escape")
+	case errors.As(err, &addrErr), errors.As(err, &portErr):
+		return errors.New("invalid host or port")
+	case errors.As(err, &parseErr), strings.Contains(text, "://"), strings.Contains(text, "password="):
+		return errors.New("invalid url")
+	default:
+		return err
+	}
 }
 
 // PrepSort prepares sort params for mongo driver and returns bson.D
