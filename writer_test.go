@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 	driver "go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func TestWriter(t *testing.T) {
@@ -42,6 +43,60 @@ func TestWriter(t *testing.T) {
 	assert.Equal(t, 4, count(coll), "still 4 records, nothing left to flush")
 
 	assert.Nil(t, wr.Close())
+}
+
+func TestWriter_CloseTwice(t *testing.T) {
+	for _, autoFlush := range []time.Duration{0, time.Minute} {
+		t.Run(autoFlush.String(), func(t *testing.T) {
+			mg, coll, teardown := MakeTestConnection(t)
+			defer teardown()
+
+			wr := NewBufferedWriter(mg, "test", coll.Name(), 3).WithAutoFlush(autoFlush)
+			require.NoError(t, wr.Write(bson.M{"key1": "val1"}))
+			require.NoError(t, wr.Close())
+			require.NoError(t, wr.Close(), "nothing left to write")
+
+			count, err := coll.CountDocuments(context.Background(), bson.M{})
+			require.NoError(t, err)
+			assert.Equal(t, 1, int(count))
+		})
+	}
+}
+
+func TestWriter_CloseAgainAfterError(t *testing.T) {
+	for _, autoFlush := range []time.Duration{0, time.Minute} {
+		t.Run(autoFlush.String(), func(t *testing.T) {
+			mg, coll, teardown := MakeTestConnection(t)
+			defer teardown()
+			_, err := coll.InsertOne(context.Background(), bson.M{"_id": "same"})
+			require.NoError(t, err)
+
+			wr := NewBufferedWriter(mg, "test", coll.Name(), 3).WithAutoFlush(autoFlush)
+			require.NoError(t, wr.Write(bson.M{"_id": "same", "key1": "val1"}))
+			require.Error(t, wr.Close(), "duplicate id")
+
+			_, err = coll.DeleteOne(context.Background(), bson.M{"_id": "same"})
+			require.NoError(t, err)
+			require.NoError(t, wr.Close(), "written on the second call")
+
+			count, err := coll.CountDocuments(context.Background(), bson.M{"key1": "val1"})
+			require.NoError(t, err)
+			assert.Equal(t, 1, int(count))
+		})
+	}
+}
+
+func TestWriter_CloseAgainWithoutServer(t *testing.T) {
+	opts := options.Client().ApplyURI("mongodb://127.0.0.1:1").SetServerSelectionTimeout(300 * time.Millisecond)
+	mg, err := driver.Connect(context.Background(), opts)
+	require.NoError(t, err)
+	defer mg.Disconnect(context.Background())
+
+	wr := NewBufferedWriter(mg, "test", "test", 3).WithAutoFlush(50 * time.Millisecond)
+	require.NoError(t, wr.Write(bson.M{"key1": "val1"}))
+	require.Error(t, wr.Close())
+	time.Sleep(100 * time.Millisecond) // auto-flush was due during Close, it must not take the record
+	require.Error(t, wr.Close(), "the record is still there")
 }
 
 func TestWriter_WithCollection(t *testing.T) {

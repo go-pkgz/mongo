@@ -118,6 +118,7 @@ func TestPrepSort(t *testing.T) {
 		{nil, bson.D{}},
 		{[]string{"f1", " f2", "-f3 ", "+f4"}, bson.D{{"f1", 1}, {"f2", 1}, {"f3", -1}, {"f4", 1}}},
 		{[]string{"+f1", " -f2", "-f3", " f4 "}, bson.D{{"f1", 1}, {"f2", -1}, {"f3", -1}, {"f4", 1}}},
+		{[]string{"", "f1", " "}, bson.D{{"f1", 1}}},
 	}
 
 	for i, tt := range tbl {

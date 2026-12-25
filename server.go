@@ -61,15 +61,15 @@ func parseExtMongoURI(u string, extras []string) (host string, ex map[string]int
 }
 
 // PrepSort prepares sort params for mongo driver and returns bson.D
-// Input string provided as [+|-]field1,[+|-]field2,[+|-]field3...
+// Each field is a separate argument, provided as [+|-]field
 // + means ascending, - means descending. Lack of + or - in the beginning of the field name means ascending sort.
 func PrepSort(sort ...string) bson.D {
 	res := bson.D{}
 	for _, s := range sort {
+		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
 		}
-		s = strings.TrimSpace(s)
 		switch s[0] {
 		case '-':
 			res = append(res, bson.E{Key: s[1:], Value: -1})
