@@ -66,10 +66,10 @@ func parseExtMongoURI(u string, extras []string) (host string, ex map[string]int
 func PrepSort(sort ...string) bson.D {
 	res := bson.D{}
 	for _, s := range sort {
+		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
 		}
-		s = strings.TrimSpace(s)
 		switch s[0] {
 		case '-':
 			res = append(res, bson.E{Key: s[1:], Value: -1})
