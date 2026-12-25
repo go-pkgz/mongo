@@ -17,9 +17,9 @@ type BufferedWriter interface {
 	Close() error
 }
 
-// BufferedWriterMongo collects records in local buffer and flushes them as filled. Thread safe
-// by default using both DB and collection from provided connection.
-// Collection can be customized by WithCollection method. Optional flush duration to save on interval
+// BufferedWriterMongo collects records in local buffer and writes them to mongo as it is filled.
+// Write, Flush and Close are thread safe. WithCollection changes the collection passed to NewBufferedWriter.
+// WithAutoFlush also writes the buffer if there was no Write for the given time.
 type BufferedWriterMongo struct {
 	client         *driver.Client
 	bufferSize     int
@@ -35,7 +35,7 @@ type BufferedWriterMongo struct {
 	once          sync.Once
 }
 
-// NewBufferedWriter makes batch writer for given size and connection
+// NewBufferedWriter makes a batch writer for the given client, db, collection and size of the buffer
 func NewBufferedWriter(client *driver.Client, db, collection string, size int) *BufferedWriterMongo {
 	if size == 0 {
 		size = 1
@@ -87,7 +87,7 @@ func (bw *BufferedWriterMongo) WithAutoFlush(duration time.Duration) *BufferedWr
 	return bw
 }
 
-// Write to buffer and, as filled, to mongo. If flushDuration defined check for automatic flush
+// Write adds the record to the buffer and writes the buffer to mongo when it is full
 func (bw *BufferedWriterMongo) Write(rec interface{}) error {
 	return bw.synced(func() error {
 		bw.lastWriteTime = time.Now()
