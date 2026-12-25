@@ -2,6 +2,7 @@ package mongo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -68,7 +69,7 @@ func (bw *BufferedWriterMongo) WithAutoFlush(duration time.Duration) *BufferedWr
 					select {
 					case <-ticker.C:
 						err := bw.synced(func() error {
-							// Close cancels the context and leaves the whole buffer for the next Close if its write failed
+							// a pending tick must leave the buffer for a Close retry
 							if bw.ctx.Err() != nil || len(bw.buffer) == 0 || time.Since(bw.lastWriteTime) <= bw.flushDuration {
 								return nil
 							}
@@ -140,6 +141,10 @@ func (bw *BufferedWriterMongo) writeBuffer() (err error) {
 
 	coll := bw.client.Database(bw.db).Collection(bw.collection)
 	_, err = coll.InsertMany(context.Background(), bw.buffer) // not bw.ctx, Close cancels it even if the write failed
+	var bwe driver.BulkWriteException
+	if errors.As(err, &bwe) && len(bwe.WriteErrors) > 0 {
+		bw.buffer = bw.buffer[bwe.WriteErrors[0].Index:] // the insert is ordered, a retry must not store the records before it again
+	}
 	return err
 }
 
