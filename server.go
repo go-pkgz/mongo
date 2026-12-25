@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/url"
 	"regexp"
@@ -20,20 +21,20 @@ import (
 func Connect(ctx context.Context, opts *options.ClientOptions, u string, extras ...string) (*driver.Client, map[string]interface{}, error) {
 	mongoURL, extMap, err := parseExtMongoURI(u, extras)
 	if err != nil {
-		return nil, nil, fmt.Errorf("can't parse mongo url: %w", hideURL(err))
+		return nil, nil, fmt.Errorf("can't parse mongo url: %w", hideURL(err, u))
 	}
 
 	res, err := driver.Connect(ctx, opts.ApplyURI(mongoURL))
 	if err != nil {
-		return nil, nil, fmt.Errorf("can't connect to mongo: %w", hideURL(err))
+		return nil, nil, fmt.Errorf("can't connect to mongo: %w", hideURL(err, u))
 	}
 
 	if err = res.Ping(ctx, nil); err != nil {
 		// the server quotes the name it rejects, and with a malformed url a password can be a part of this name
 		if strings.Contains(err.Error(), "(InvalidNamespace)") {
-			err = errors.New("invalid database name")
+			return nil, nil, errors.New("can't ping mongo: invalid database name")
 		}
-		return nil, nil, fmt.Errorf("can't ping mongo: %w", err)
+		return nil, nil, fmt.Errorf("can't ping mongo: %w", hideHost(err, u))
 	}
 
 	return res, extMap, nil
@@ -67,7 +68,8 @@ func parseExtMongoURI(u string, extras []string) (host string, ex map[string]int
 }
 
 // hideURL replaces the errors that quote the url or a part of it, as the password may be in this part
-func hideURL(err error) error {
+func hideURL(err error, u string) error {
+	var fileErr *fs.PathError
 	var parseErr *url.Error
 	var escapeErr url.EscapeError
 	var addrErr *net.AddrError
@@ -77,16 +79,50 @@ func hideURL(err error) error {
 	if errors.As(err, &dnsErr) {
 		text = strings.ToLower(dnsErr.Error()) // the driver may add a link to its docs
 	}
+	quoted := strings.Contains(text, "://") || strings.Contains(text, "password=")
 	switch {
+	case errors.As(err, &fileErr) && (quoted || hasLateAt(u)):
+		return fileErr.Err // without the path
 	case errors.As(err, &escapeErr):
 		return errors.New("invalid url escape")
 	case errors.As(err, &addrErr), errors.As(err, &portErr):
 		return errors.New("invalid host or port")
-	case errors.As(err, &parseErr), strings.Contains(text, "://"), strings.Contains(text, "password="):
+	case errors.As(err, &parseErr), quoted:
 		return errors.New("invalid url")
+	case strings.Contains(text, "saslprepping password"): // names the wrong character
+		return errors.New("invalid character in the password")
+	case strings.HasPrefix(text, "error parsing uri: unescaped "): // names the sign only
+		return err
 	default:
+		return hideHost(err, u)
+	}
+}
+
+// hideHost replaces an error that may name the host if this host may be a part of the password
+func hideHost(err error, u string) error {
+	if !hasLateAt(u) {
 		return err
 	}
+	for _, ctxErr := range []error{context.DeadlineExceeded, context.Canceled} {
+		if errors.Is(err, ctxErr) {
+			return fmt.Errorf("connection failed, check the url: %w", ctxErr)
+		}
+	}
+	return errors.New("connection failed, check the url")
+}
+
+// hasLateAt checks for an @ in the path or in the options, and for an escaped one after the user info. It is valid
+// there, but it can also be the one before the real host, if the password has an unescaped slash, question mark or
+// at sign. The driver can take a part of the password for the host then.
+func hasLateAt(u string) bool {
+	_, rest, _ := strings.Cut(u, "://")
+	if i := strings.IndexAny(rest, "/?"); i >= 0 && strings.Contains(rest[i:], "@") {
+		return true
+	}
+	if _, hosts, ok := strings.Cut(rest, "@"); ok {
+		rest = hosts
+	}
+	return reEscapedAt.MatchString(rest)
 }
 
 // PrepSort prepares sort params for mongo driver and returns bson.D
@@ -126,6 +162,9 @@ func Bind(r io.Reader, v interface{}) error {
 }
 
 var reMongoURL = regexp.MustCompile(`mongodb(\+srv)?://([^:]+):([^@]+)@[^/]+/?.*`)
+
+// reEscapedAt finds an escaped @, also if the URL was escaped more than once
+var reEscapedAt = regexp.MustCompile(`%(25)*40`)
 
 // SecretsMongoUrls retrieves passwords from mongo urls.
 // this is needed to pass mongo password to the logging masking function
