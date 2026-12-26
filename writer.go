@@ -98,7 +98,7 @@ func (bw *BufferedWriterMongo) Write(rec interface{}) error {
 		bw.buffer = append(bw.buffer, rec)
 		if len(bw.buffer) >= bw.bufferSize {
 			if err := bw.writeBuffer(); err != nil {
-				return fmt.Errorf("failed to write to %s/%s, %v", bw.db, bw.collection, err)
+				return fmt.Errorf("failed to write to %s/%s, %w", bw.db, bw.collection, err)
 			}
 			bw.buffer = bw.buffer[0:0]
 		}
@@ -116,7 +116,7 @@ func (bw *BufferedWriterMongo) flush() error {
 	err := bw.writeBuffer()
 	bw.buffer = bw.buffer[0:0]
 	if err != nil {
-		return fmt.Errorf("failed to flush to %s/%s, %v", bw.db, bw.collection, err)
+		return fmt.Errorf("failed to flush to %s/%s, %w", bw.db, bw.collection, err)
 	}
 	return nil
 }
