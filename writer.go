@@ -25,15 +25,12 @@ type BufferedWriterMongo struct {
 	client         *driver.Client
 	bufferSize     int
 	db, collection string
-	flushDuration  time.Duration
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	cancel context.CancelFunc // stops the auto-flusher, nil if there was none
 
 	buffer        []interface{}
 	lock          sync.Mutex
 	lastWriteTime time.Time
-	once          sync.Once
 }
 
 // NewBufferedWriter makes a batch writer for the given client, db, collection and size of the buffer
@@ -56,36 +53,42 @@ func (bw *BufferedWriterMongo) WithCollection(collection string) *BufferedWriter
 	return bw
 }
 
-// WithAutoFlush sets auto flush duration
+// WithAutoFlush sets auto flush duration, a new call replaces the duration and zero turns auto flush off
 func (bw *BufferedWriterMongo) WithAutoFlush(duration time.Duration) *BufferedWriterMongo {
-	bw.flushDuration = duration
-	if duration > 0 { // activate background auto-flush
-		bw.once.Do(func() {
-			bw.ctx, bw.cancel = context.WithCancel(context.Background())
-			ticker := time.NewTicker(duration)
-			go func() {
-				defer bw.cancel()
-				for {
-					select {
-					case <-ticker.C:
-						err := bw.synced(func() error {
-							// a pending tick must leave the buffer for a Close retry
-							if bw.ctx.Err() != nil || len(bw.buffer) == 0 || time.Since(bw.lastWriteTime) <= bw.flushDuration {
-								return nil
-							}
-							return bw.flush()
-						})
-						if err != nil {
-							log.Printf("[WARN] flush failed, %s", err)
-						}
-					case <-bw.ctx.Done():
-						return
-					}
-				}
-			}()
-		})
+	bw.lock.Lock()
+	defer bw.lock.Unlock()
+	if bw.cancel != nil {
+		bw.cancel() // terminate the auto-flusher of the previous call
+	}
+	if duration > 0 {
+		var ctx context.Context
+		ctx, bw.cancel = context.WithCancel(context.Background())
+		go bw.autoFlush(ctx, duration)
 	}
 	return bw
+}
+
+// autoFlush flushes the buffer if there was no Write for the given duration, until the context is canceled
+func (bw *BufferedWriterMongo) autoFlush(ctx context.Context, duration time.Duration) {
+	ticker := time.NewTicker(duration)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			err := bw.synced(func() error {
+				// a pending tick must leave the buffer for a Close retry
+				if ctx.Err() != nil || len(bw.buffer) == 0 || time.Since(bw.lastWriteTime) <= duration {
+					return nil
+				}
+				return bw.flush()
+			})
+			if err != nil {
+				log.Printf("[WARN] flush failed, %s", err)
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // Write adds the record to the buffer and writes the buffer to mongo when it is full
@@ -124,9 +127,8 @@ func (bw *BufferedWriterMongo) Close() (err error) {
 		if err = bw.writeBuffer(); err == nil {
 			bw.buffer = bw.buffer[0:0]
 		}
-		if bw.flushDuration > 0 {
+		if bw.cancel != nil {
 			bw.cancel()
-			<-bw.ctx.Done()
 		}
 		return err
 	})
@@ -140,7 +142,7 @@ func (bw *BufferedWriterMongo) writeBuffer() (err error) {
 	}
 
 	coll := bw.client.Database(bw.db).Collection(bw.collection)
-	_, err = coll.InsertMany(context.Background(), bw.buffer) // not bw.ctx, Close cancels it even if the write failed
+	_, err = coll.InsertMany(context.Background(), bw.buffer) // not the auto-flusher's context, it is canceled when Close runs again
 	var bwe driver.BulkWriteException
 	if errors.As(err, &bwe) && len(bwe.WriteErrors) > 0 {
 		bw.buffer = bw.buffer[bwe.WriteErrors[0].Index:] // the insert is ordered, a retry must not store the records before it again
