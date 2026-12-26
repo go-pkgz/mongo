@@ -117,6 +117,8 @@ func TestServer_PingErrorHidesHostWithPassword(t *testing.T) {
 		"mongodb://user:12/c?d=e%40127.0.0.1:27017/test",
 		"mongodb://user:a@secret%2540127.0.0.1:27017/test",
 		"mongodb://user%253Asecret%2540127.0.0.1%253A27017/test",
+		"mongodb://host.invalid&tlsCertificateKeyFile=key.pem&tlsCertificateKeyFilePassword=secret",
+		"mongodb://user:pass@host.invalid,tlsCertificateKeyFile=key.pem&tlsCertificateKeyFilePassword=secret",
 	} {
 		_, _, err := Connect(context.Background(), opts(), u)
 		require.EqualError(t, err, "can't ping mongo: connection failed, check the url", u)
@@ -146,6 +148,10 @@ func TestServer_PingErrorHidesHostWithPassword(t *testing.T) {
 
 	_, _, err := Connect(context.Background(), opts(), "mongodb://user%40corp:secret@host.invalid/test?appName=app")
 	require.ErrorContains(t, err, "host.invalid", "no at sign after the host")
+
+	_, _, err = Connect(context.Background(), opts(), "mongodb://host.invalid/test?tlsCertificateKeyFilePassword=secret")
+	require.ErrorContains(t, err, "host.invalid", "password of the key in the options only")
+	require.NotContains(t, err.Error(), "secret")
 }
 
 func TestServer_hideURLKeepsDNSError(t *testing.T) {
