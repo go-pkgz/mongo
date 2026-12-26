@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/event"
 	driver "go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
@@ -152,6 +153,31 @@ func TestServer_PingErrorHidesHostWithPassword(t *testing.T) {
 	_, _, err = Connect(context.Background(), opts(), "mongodb://host.invalid/test?tlsCertificateKeyFilePassword=secret")
 	require.ErrorContains(t, err, "host.invalid", "password of the key in the options only")
 	require.NotContains(t, err.Error(), "secret")
+}
+
+func TestServer_PingErrorClosesClient(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	withUser := strings.Replace(getMongoURL(t), "mongodb://", "mongodb://user:secret@", 1)
+	tests := []struct {
+		name, url, err string
+		ctx            context.Context
+	}{
+		{"unreachable server", "mongodb://127.0.0.1:1/test", "server selection timeout", context.Background()},
+		{"canceled context", "mongodb://127.0.0.1:1/test", "context canceled", canceled},
+		{"rejected database name", withUser + "/a.b", "invalid database name", context.Background()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			closed := false
+			opts := options.Client().SetServerSelectionTimeout(time.Second).SetServerMonitor(
+				&event.ServerMonitor{TopologyClosed: func(*event.TopologyClosedEvent) { closed = true }})
+			client, _, err := Connect(tt.ctx, opts, tt.url)
+			require.ErrorContains(t, err, tt.err)
+			assert.Nil(t, client)
+			assert.True(t, closed)
+		})
+	}
 }
 
 func TestServer_hideURLKeepsDNSError(t *testing.T) {

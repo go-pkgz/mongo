@@ -30,6 +30,11 @@ func Connect(ctx context.Context, opts *options.ClientOptions, u string, extras 
 	}
 
 	if err = res.Ping(ctx, nil); err != nil {
+		// a canceled context skips the wait for in-use connections after a failed ping
+		closeCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = res.Disconnect(closeCtx)
+
 		// the server quotes the name it rejects, and with a malformed url a password can be a part of this name
 		if strings.Contains(err.Error(), "(InvalidNamespace)") {
 			return nil, nil, errors.New("can't ping mongo: invalid database name")
