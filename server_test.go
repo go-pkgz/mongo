@@ -3,8 +3,11 @@ package mongo
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +39,119 @@ func TestServer_NewServerBad(t *testing.T) {
 	_, _, err = Connect(ctx, options.Client(), "mongodb://127.0.0.1:27019/test?blah=xxx")
 	assert.NotNil(t, err)
 	t.Log(err)
+}
+
+func TestServer_ErrorHidesPassword(t *testing.T) {
+	const parse, connect = "can't parse mongo url: ", "can't connect to mongo: "
+	tests := []struct {
+		name, url, err string
+		extras         []string
+	}{
+		{"wrong port with extra params", "mongodb://user:secret@127.0.0.1:27o17/test?foo=bar", parse + "invalid url", []string{"foo"}},
+		{"wrong port", "mongodb://user:secret@127.0.0.1:27o17/test", connect + "invalid host or port", nil},
+		{"wrong escape", "mongodb://user:100%secret@127.0.0.1:27017/test", connect + "invalid url escape", nil},
+		{"wrong escape with extra params", "mongodb://user:100%secret@127.0.0.1:27017/test?foo=bar",
+			parse + "invalid url escape", []string{"foo"}},
+		{"slash in the password", "mongodb://user:sec/ret@127.0.0.1:27017/test",
+			connect + "error parsing uri: unescaped slash in password", nil},
+		{"at sign and slash in the password", "mongodb://user:a@secret/100%secret@127.0.0.1:27017/test", connect + "invalid url escape", nil},
+		{"at sign and colon in the password", "mongodb://user:a@b:secret/c@127.0.0.1:27017/test", connect + "invalid host or port", nil},
+		{"escaped at sign before the host", "mongodb://user:secret%40127.0.0.1:27017/test", connect + "invalid host or port", nil},
+		{"no at sign before the host", "mongodb://user:secret127.0.0.1:27017/test", connect + "invalid host or port", nil},
+		{"password of the key", "mongodb://127.0.0.1:27017/test?tlsCertificateKeyFilePassword=100%secret", connect + "invalid url escape", nil},
+		{"password of the key in another option", "mongodb://127.0.0.1:27017/test?tls=true?tlsCertificateKeyFilePassword=secret",
+			connect + "invalid url", nil},
+		{"two urls", "mongodb://user:secret1@127.0.0.1:27017/test?tls=true,mongodb://user:secret2@127.0.0.1:27018/test",
+			connect + "invalid url", nil},
+		{"two urls with a service name", "mongodb+srv://user:secret1@a.example.com/test?srvServiceName=mongodb," +
+			"mongodb+srv://user:secret2@b.example.com/test", connect + "invalid url", nil},
+		{"at sign and slash in the password with srv", "mongodb+srv://user:a@secret.invalid/c@example.com/test",
+			connect + "connection failed, check the url", nil},
+		{"escaped at sign before the host with srv", "mongodb+srv://user:a@secret.invalid%40example.com/test",
+			connect + "connection failed, check the url", nil},
+		{"control character in the password", "mongodb://user:sec%07ret@127.0.0.1:27017/test",
+			connect + "invalid character in the password", nil},
+		{"missing file", "mongodb://127.0.0.1:27017/test?tls=true&tlsCAFile=missing.pem",
+			connect + "open missing.pem: no such file or directory", nil},
+		{"missing file with a url as the path", "mongodb://127.0.0.1:27017/test?tls=true&tlsCAFile=file:///missing.pem",
+			connect + "no such file or directory", nil},
+		{"missing file with an at sign in the path", "mongodb://user:secret@127.0.0.1:27017/test?tls=true&tlsCAFile=a@b.pem",
+			connect + "no such file or directory", nil},
+		{"wrong option", "mongodb://user:secret@127.0.0.1:27017/test?maxPoolSize=ten",
+			connect + `error parsing uri: invalid value for "maxPoolSize": "ten"`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := Connect(context.Background(), options.Client(), tt.url, tt.extras...)
+			assert.EqualError(t, err, tt.err)
+		})
+	}
+}
+
+func TestServer_PingErrorHidesPassword(t *testing.T) {
+	mongoURL := strings.Replace(getMongoURL(t), "mongodb://", "mongodb://user:secret1@", 1)
+	for _, path := range []string{
+		"/test,mongodb://user:secret2@127.0.0.1:27018/test",
+		"/test,mongodb+srv://user:secret2@example.com/test",
+		"//user:secret2@127.0.0.1:27018/test",
+		"/test&tlsCertificateKeyFile=/key.pem&tlsCertificateKeyFilePassword=secret2",
+	} {
+		_, _, err := Connect(context.Background(), options.Client(), mongoURL+path)
+		assert.EqualError(t, err, "can't ping mongo: invalid database name", path)
+	}
+
+	_, _, err := Connect(context.Background(), options.Client(), mongoURL+"/test")
+	assert.ErrorContains(t, err, "Authentication failed")
+}
+
+func TestServer_PingErrorHidesHostWithPassword(t *testing.T) {
+	opts := func() *options.ClientOptions {
+		return options.Client().SetServerSelectionTimeout(100 * time.Millisecond)
+	}
+	for _, u := range []string{
+		"mongodb://user:a@secret.invalid/c@127.0.0.1:27017/test",
+		"mongodb://user:a@secret.invalid/c?d=e@127.0.0.1:27017/test",
+		"mongodb://user:a@secret%40127.0.0.1:27017/test",
+		"mongodb://user:12/x%40127.0.0.1:27017/test",
+		"mongodb://user:a@secret.invalid/c?d=e%40127.0.0.1:27017/test",
+		"mongodb://user:12/c?d=e%40127.0.0.1:27017/test",
+		"mongodb://user:a@secret%2540127.0.0.1:27017/test",
+		"mongodb://user%253Asecret%2540127.0.0.1%253A27017/test",
+	} {
+		_, _, err := Connect(context.Background(), opts(), u)
+		require.EqualError(t, err, "can't ping mongo: connection failed, check the url", u)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, err = Connect(ctx, opts(), u)
+		require.EqualError(t, err, "can't ping mongo: connection failed, check the url: context canceled", u)
+		require.ErrorIs(t, err, context.Canceled)
+
+		ctx, cancel = context.WithTimeout(context.Background(), time.Millisecond)
+		_, _, err = Connect(ctx, opts(), u)
+		cancel()
+		require.EqualError(t, err, "can't ping mongo: connection failed, check the url: context deadline exceeded", u)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	}
+
+	// removing the extra param changes the options, the rest of the password in them is escaped or dropped
+	for _, u := range []string{
+		"mongodb://user:12/cr?et@127.0.0.1:27017/test?foo=bar",
+		"mongodb://user:a@secret.invalid?b;c@127.0.0.1:27017/test",
+		"mongodb://user:12?b;c@127.0.0.1:27017/test",
+	} {
+		_, _, err := Connect(context.Background(), opts(), u, "foo")
+		require.EqualError(t, err, "can't ping mongo: connection failed, check the url", u)
+	}
+
+	_, _, err := Connect(context.Background(), opts(), "mongodb://user%40corp:secret@host.invalid/test?appName=app")
+	require.ErrorContains(t, err, "host.invalid", "no at sign after the host")
+}
+
+func TestServer_hideURLKeepsDNSError(t *testing.T) {
+	err := fmt.Errorf("see https://pkg.go.dev/go.mongodb.org/mongo-driver/mongo#hdr-Potential_DNS_Issues: %w",
+		&net.DNSError{Err: "cannot unmarshal DNS message", Name: "_mongodb._tcp.example.com"})
+	assert.Equal(t, err, hideURL(err, "mongodb+srv://user:secret@example.com/test"))
 }
 
 func TestServer_parse(t *testing.T) {
