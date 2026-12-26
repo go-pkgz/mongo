@@ -24,7 +24,7 @@ _note: version 1 (mgo based) is deprecated_
 
 - `BufferedWriter` implements buffered writer to mongo. Write method caching internally till it reached buffer size. Flush methods can be called manually at any time. 
   - `WithCollection` sets collection name to write to
-  - `WithAutoFlush` sets auto flush duration
+  - `WithAutoFlush` sets auto flush duration, zero turns auto flush off
   
 - `PrepSort` - prepares sort object `bson.D` from strings like `"a", "-b"`
 - `PrepIndex` - prepares index object `driver.IndexModel` from strings like `"a", "-b"`

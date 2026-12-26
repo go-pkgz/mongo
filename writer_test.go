@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -228,6 +229,54 @@ func TestWriter_WithAutoFlush(t *testing.T) {
 	assert.Nil(t, wr.Flush())
 	assert.Equal(t, 7, count(), "still 7 records, nothing left to flush")
 	assert.Nil(t, wr.Close())
+}
+
+func TestWriter_WithAutoFlushAgain(t *testing.T) {
+	t.Run("turned off", func(t *testing.T) {
+		mg, coll, teardown := MakeTestConnection(t)
+		defer teardown()
+
+		wr := NewBufferedWriter(mg, "test", coll.Name(), 3).WithAutoFlush(50 * time.Millisecond).WithAutoFlush(0)
+		require.NoError(t, wr.Write(bson.M{"key1": "val1"}))
+		time.Sleep(200 * time.Millisecond)
+		count, err := coll.CountDocuments(context.Background(), bson.M{})
+		require.NoError(t, err)
+		assert.Equal(t, 0, int(count), "not flushed")
+
+		require.NoError(t, wr.Close())
+		count, err = coll.CountDocuments(context.Background(), bson.M{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, int(count))
+	})
+
+	t.Run("shorter duration", func(t *testing.T) {
+		mg, coll, teardown := MakeTestConnection(t)
+		defer teardown()
+
+		wr := NewBufferedWriter(mg, "test", coll.Name(), 3).WithAutoFlush(time.Hour).WithAutoFlush(50 * time.Millisecond)
+		defer wr.Close()
+		require.NoError(t, wr.Write(bson.M{"key1": "val1"}))
+		assert.Eventually(t, func() bool {
+			count, err := coll.CountDocuments(context.Background(), bson.M{})
+			return err == nil && count == 1
+		}, 5*time.Second, 20*time.Millisecond)
+	})
+}
+
+func TestWriter_AutoFlusherStops(t *testing.T) {
+	// synctest.Test panics if a goroutine is still running at the end
+	t.Run("turned off", func(t *testing.T) {
+		synctest.Test(t, func(*testing.T) {
+			NewBufferedWriter(nil, "test", "test", 3).WithAutoFlush(time.Hour).WithAutoFlush(0)
+		})
+	})
+
+	t.Run("closed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			wr := NewBufferedWriter(nil, "test", "test", 3).WithAutoFlush(time.Hour).WithAutoFlush(time.Minute)
+			require.NoError(t, wr.Close())
+		})
+	})
 }
 
 func TestWriter_ParallelWithAutoFlush(t *testing.T) {
