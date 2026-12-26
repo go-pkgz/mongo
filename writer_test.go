@@ -135,6 +135,32 @@ func TestWriter_WriteAgainAfterPartialWrite(t *testing.T) {
 	}
 }
 
+func TestWriter_KeepsDriverError(t *testing.T) {
+	tbl := []struct {
+		name string
+		call func(wr *BufferedWriterMongo) error
+	}{
+		{"write", func(wr *BufferedWriterMongo) error { return wr.Write(bson.M{"key1": "val1"}) }},
+		{"flush", func(wr *BufferedWriterMongo) error { return wr.Flush() }},
+		{"close", func(wr *BufferedWriterMongo) error { return wr.Close() }},
+	}
+
+	for _, tt := range tbl {
+		t.Run(tt.name, func(t *testing.T) {
+			mg, coll, teardown := MakeTestConnection(t)
+			defer teardown()
+			_, err := coll.InsertOne(context.Background(), bson.M{"_id": "same"})
+			require.NoError(t, err)
+
+			wr := NewBufferedWriter(mg, "test", coll.Name(), 2)
+			require.NoError(t, wr.Write(bson.M{"_id": "same"}))
+			err = tt.call(wr)
+			require.Error(t, err)
+			assert.True(t, driver.IsDuplicateKeyError(err), err.Error())
+		})
+	}
+}
+
 func TestWriter_CloseAgainWithoutServer(t *testing.T) {
 	opts := options.Client().ApplyURI("mongodb://127.0.0.1:1").SetServerSelectionTimeout(300 * time.Millisecond)
 	mg, err := driver.Connect(context.Background(), opts)
