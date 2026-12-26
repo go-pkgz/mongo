@@ -98,9 +98,10 @@ func hideURL(err error, u string) error {
 	}
 }
 
-// hideHost replaces an error that may name the host if this host may be a part of the password
+// hideHost replaces an error that may name the host if a part of the password or the password option
+// may be in this host
 func hideHost(err error, u string) error {
-	if !hasLateAt(u) {
+	if !hasLateAt(u) && !strings.Contains(strings.ToLower(err.Error()), "password=") {
 		return err
 	}
 	for _, ctxErr := range []error{context.DeadlineExceeded, context.Canceled} {
